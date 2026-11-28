@@ -12,8 +12,12 @@ jobs:
 
       - name: Build QB64-PE
         run: |
+          # the runner image's package lists can be stale; superseded versions 404 on the mirrors
+          sudo apt-get update
           git clone --depth 1 --branch v4.7.0-GLFW https://github.com/QB64-Phoenix-Edition/QB64pe.git "$HOME/qb64pe"
           bash "$HOME/qb64pe/setup_lnx.sh" dont_run
+          # setup_lnx.sh exits 0 even when the build fails, so check for the binary
+          test -x "$HOME/qb64pe/qb64pe" || { echo "QB64-PE build failed"; exit 1; }
 
       - name: Run tests
         run: sh tests/run-tests.sh "$HOME/qb64pe"
