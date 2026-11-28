@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Faster
+
+- Finding a section no longer reads the file from the top. Section headers are kept in an index, which most edits update in place, so reading and writing keys in large files is much faster. In QBSQL, which keeps each table row in its own section, a query over 1,600 rows went from 5.4 s to 0.02 s.
+- With `IniDisableAutoCommit` set, writes no longer keep a copy of the whole file for undoing a failed save.
+
 ## v2.0
 
 The library was rewritten around a single line-by-line parser. The API is the same, but please check **Behavior changes** below.

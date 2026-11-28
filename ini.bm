@@ -6,6 +6,13 @@
 'Internally, the whole file is kept in memory (IniWholeFile$) and parsed line by line.
 'Every line is classified by IniParseLine as one of:
 '    0 = blank, 1 = comment, 2 = [section] header, 3 = key=value, 4 = anything else
+'
+'Section headers are indexed (see "section index" below), so finding a section
+'doesn't scan the file. The index is declared here rather than in ini.bi, which is optional.
+
+REDIM IniIdxName$(0), IniIdxPos&(0), IniIdxNext&(0), IniIdxHash&(0)
+DIM IniIdxCount&, IniIdxCap&, IniIdxHashSize&, IniIdxVersion&, IniIdxValid%%
+DIM IniIdxHintKind%%, IniIdxHintAt&, IniIdxHintName$, IniIdxHintVersion&
 
 '================================================================ reading
 
@@ -219,6 +226,7 @@ SUB WriteSetting (file$, __section$, __key$, __value$)
             IniLastKey$ = nm$
             IF IniDecodeValue$(raw$) = value$ THEN IniCODE = 8: EXIT SUB
             IniSplitLine t$, prefix$, suffix$
+            IniIndexHint 1, lineStart&, ""
             IniApply LEFT$(IniWholeFile$, lineStart& - 1) + prefix$ + enc$ + suffix$ + MID$(IniWholeFile$, contentEnd&)
             IF IniCODE = 0 THEN IniCODE = 4
         ELSE
@@ -233,6 +241,7 @@ SUB WriteSetting (file$, __section$, __key$, __value$)
                     IF kind%% = 2 THEN newLine$ = newLine$ + IniLF$
                 END IF
             END IF
+            IniIndexHint 1, q&, ""
             IniApply IniInsertLine$(q&, newLine$)
             IF IniCODE = 0 THEN
                 IF sectName$ = "" THEN IniCODE = 5 ELSE IniCODE = 7
@@ -243,6 +252,7 @@ SUB WriteSetting (file$, __section$, __key$, __value$)
         doc$ = IniWholeFile$
         IF RIGHT$(doc$, 1) <> CHR$(10) THEN doc$ = doc$ + IniLF$
         IF NOT IniLastLineBlank%%(doc$) THEN doc$ = doc$ + IniLF$
+        IniIndexHint 2, LEN(doc$) + 1, sectName$
         IniApply doc$ + "[" + sectName$ + "]" + IniLF$ + newLine$ + IniLF$
         IF IniCODE = 0 THEN IniCODE = 9
     END IF
@@ -271,6 +281,7 @@ SUB IniDeleteKey (file$, __section$, __key$)
     IniGetLine lineStart&, t$, np&
     IniParseLine t$, kind%%, nm$, raw$
     IniLastKey$ = nm$
+    IniIndexHint 1, lineStart&, ""
     IniApply LEFT$(IniWholeFile$, lineStart& - 1) + MID$(IniWholeFile$, np&)
     IF IniCODE = 0 THEN IniCODE = 19
 END SUB
@@ -549,13 +560,16 @@ SUB IniApply (newDoc$)
     'If saving fails, the in-memory file is restored, so memory and disk stay in sync.
     SHARED IniCODE, IniWholeFile$, IniDisableAutoCommit, IniDirty%%, IniDocVersion&
 
-    DIM old$, oldDirty%%
+    DIM old$, oldDirty%%, oldLength&
 
-    old$ = IniWholeFile$
+    'the old copy is only needed to undo a failed save
+    IF IniDisableAutoCommit = 0 THEN old$ = IniWholeFile$
     oldDirty%% = IniDirty%%
+    oldLength& = LEN(IniWholeFile$)
     IniWholeFile$ = newDoc$
     IniDirty%% = -1
     IniDocVersion& = IniDocVersion& + 1
+    IniIndexUpdate oldLength&
     IniCODE = 0
 
     IF IniDisableAutoCommit = 0 THEN
@@ -694,29 +708,167 @@ FUNCTION IniFindSection%% (sectName$, hdr&, body&, sectEnd&)
     'Locates a section ("" = global keys before the first [section]).
     'hdr& = header line (0 for global), body& = first line after it,
     'sectEnd& = start of the next [section] header (or end of file + 1).
-    SHARED IniWholeFile$
-    DIM t$, nm$, raw$, target$, kind%%, found%%, p&, np&, L&
+    SHARED IniWholeFile$, IniIdxPos&(), IniIdxCount&
+    DIM i&, e&
+
+    IniIndexEnsure
+    hdr& = 0
+    body& = 1
+    sectEnd& = LEN(IniWholeFile$) + 1
+
+    IF sectName$ = "" THEN
+        i& = 0
+    ELSE
+        i& = IniIndexFind&(LCASE$(IniTrim$(sectName$)))
+        IF i& = 0 THEN EXIT FUNCTION
+        hdr& = IniIdxPos&(i&)
+        e& = INSTR(hdr&, IniWholeFile$, CHR$(10))
+        IF e& = 0 THEN e& = LEN(IniWholeFile$) + 1
+        body& = e& + 1
+    END IF
+    IF i& < IniIdxCount& THEN sectEnd& = IniIdxPos&(i& + 1)
+
+    IniFindSection%% = -1
+END FUNCTION
+
+'================================================================ section index
+'IniIdxPos&(1 TO IniIdxCount&) holds where each [section] header line starts, in file
+'order, and IniIdxName$() its name in lower case. A hash table (IniIdxHash&, chained
+'through IniIdxNext&) finds the first section with a given name.
+'The index is valid while IniIdxVersion& = IniDocVersion&. Edits that only shift the
+'text after one point, or add a section at the end, call IniIndexHint before IniApply,
+'and IniApply updates the index instead of letting it be rebuilt.
+
+FUNCTION IniIndexIsCurrent%%
+    'True when the index matches the document without a rebuild (used by the tests)
+    SHARED IniDocVersion&, IniIdxVersion&, IniIdxValid%%
+    IniIndexIsCurrent%% = IniIdxValid%% AND IniIdxVersion& = IniDocVersion&
+END FUNCTION
+
+SUB IniIndexEnsure
+    SHARED IniDocVersion&, IniIdxVersion&, IniIdxValid%%
+    IF IniIdxValid%% = 0 OR IniIdxVersion& <> IniDocVersion& THEN IniIndexBuild
+END SUB
+
+SUB IniIndexBuild
+    SHARED IniWholeFile$, IniDocVersion&, IniIdxCount&, IniIdxVersion&, IniIdxValid%%
+    SHARED IniIdxHash&(), IniIdxHashSize&
+    DIM t$, nm$, raw$, kind%%, p&, np&, L&
+
+    IniIdxCount& = 0
+    IF IniIdxHashSize& = 0 THEN IniIdxHashSize& = 1024
+    REDIM IniIdxHash&(0 TO IniIdxHashSize& - 1)
 
     L& = LEN(IniWholeFile$)
-    hdr& = 0
-    body& = 0
-    sectEnd& = L& + 1
-    target$ = LCASE$(sectName$)
-    IF sectName$ = "" THEN found%% = -1: body& = 1
-
     p& = 1
     DO WHILE p& <= L&
         IniGetLine p&, t$, np&
         IniParseLine t$, kind%%, nm$, raw$
-        IF kind%% = 2 THEN
-            IF found%% THEN sectEnd& = p&: EXIT DO
-            IF LCASE$(nm$) = target$ THEN found%% = -1: hdr& = p&: body& = np&
-        END IF
+        IF kind%% = 2 THEN IniIndexAdd LCASE$(nm$), p&
         p& = np&
     LOOP
 
-    IniFindSection%% = found%%
+    IniIdxVersion& = IniDocVersion&
+    IniIdxValid%% = -1
+END SUB
+
+SUB IniIndexAdd (nm$, position&)
+    'Adds a section header at the end of the index (position& must be after the others)
+    SHARED IniIdxName$(), IniIdxPos&(), IniIdxNext&(), IniIdxHash&()
+    SHARED IniIdxCount&, IniIdxCap&, IniIdxHashSize&
+    DIM h&, i&
+
+    IF IniIdxCount& + 1 > IniIdxCap& THEN
+        IF IniIdxCap& = 0 THEN
+            IniIdxCap& = 256
+            REDIM IniIdxName$(0 TO IniIdxCap&), IniIdxPos&(0 TO IniIdxCap&), IniIdxNext&(0 TO IniIdxCap&)
+        ELSE
+            IniIdxCap& = IniIdxCap& * 2
+            REDIM _PRESERVE IniIdxName$(0 TO IniIdxCap&)
+            REDIM _PRESERVE IniIdxPos&(0 TO IniIdxCap&)
+            REDIM _PRESERVE IniIdxNext&(0 TO IniIdxCap&)
+        END IF
+    END IF
+
+    'keep the hash table at most half full
+    IF (IniIdxCount& + 1) * 2 > IniIdxHashSize& THEN
+        IniIdxHashSize& = IniIdxHashSize& * 2
+        REDIM IniIdxHash&(0 TO IniIdxHashSize& - 1)
+        FOR i& = 1 TO IniIdxCount&
+            IF IniIdxNext&(i&) <> -1 THEN 'skip duplicates, which aren't in the table
+                h& = IniHash&(IniIdxName$(i&))
+                IniIdxNext&(i&) = IniIdxHash&(h&)
+                IniIdxHash&(h&) = i&
+            END IF
+        NEXT
+    END IF
+
+    IniIdxCount& = IniIdxCount& + 1
+    IniIdxName$(IniIdxCount&) = nm$
+    IniIdxPos&(IniIdxCount&) = position&
+    IF IniIndexFind&(nm$) THEN
+        'a later section with the same name is never found; IniIdxNext& = -1 marks it
+        IniIdxNext&(IniIdxCount&) = -1
+    ELSE
+        h& = IniHash&(nm$)
+        IniIdxNext&(IniIdxCount&) = IniIdxHash&(h&)
+        IniIdxHash&(h&) = IniIdxCount&
+    END IF
+END SUB
+
+FUNCTION IniIndexFind& (nm$)
+    'Index of the first section named nm$ (in lower case), or 0
+    SHARED IniIdxName$(), IniIdxNext&(), IniIdxHash&(), IniIdxHashSize&
+    DIM i&
+    IF IniIdxHashSize& = 0 THEN EXIT FUNCTION
+    i& = IniIdxHash&(IniHash&(nm$))
+    DO WHILE i& > 0
+        IF IniIdxName$(i&) = nm$ THEN IniIndexFind& = i&: EXIT FUNCTION
+        i& = IniIdxNext&(i&)
+    LOOP
 END FUNCTION
+
+FUNCTION IniHash& (s$)
+    SHARED IniIdxHashSize&
+    DIM h&, i&
+    FOR i& = 1 TO LEN(s$)
+        h& = (h& * 31 + ASC(s$, i&)) AND &HFFFFFF
+    NEXT
+    IniHash& = h& AND (IniIdxHashSize& - 1)
+END FUNCTION
+
+SUB IniIndexHint (kind%%, position&, nm$)
+    'Called right before IniApply by edits the index can follow:
+    '  kind 1: the text changes at position&, which is after the header of the section
+    '          being edited; headers from position& on move by the change in length.
+    '  kind 2: a new section nm$ is added at the end, with its header at position&.
+    SHARED IniDocVersion&, IniIdxHintKind%%, IniIdxHintAt&, IniIdxHintName$, IniIdxHintVersion&
+    IniIdxHintKind%% = kind%%
+    IniIdxHintAt& = position&
+    IniIdxHintName$ = LCASE$(IniTrim$(nm$))
+    IniIdxHintVersion& = IniDocVersion&
+END SUB
+
+SUB IniIndexUpdate (oldLength&)
+    'Called by IniApply after IniDocVersion& has moved on to the new document
+    SHARED IniWholeFile$, IniDocVersion&, IniIdxPos&(), IniIdxCount&, IniIdxVersion&, IniIdxValid%%
+    SHARED IniIdxHintKind%%, IniIdxHintAt&, IniIdxHintName$, IniIdxHintVersion&
+    DIM i&, delta&
+
+    IF IniIdxValid%% AND IniIdxHintKind%% <> 0 AND IniIdxVersion& = IniDocVersion& - 1 AND IniIdxHintVersion& = IniIdxVersion& THEN
+        IF IniIdxHintKind%% = 1 THEN
+            delta& = LEN(IniWholeFile$) - oldLength&
+            FOR i& = IniIdxCount& TO 1 STEP -1
+                IF IniIdxPos&(i&) < IniIdxHintAt& THEN EXIT FOR
+                IniIdxPos&(i&) = IniIdxPos&(i&) + delta&
+            NEXT
+        ELSE
+            IniIndexAdd IniIdxHintName$, IniIdxHintAt&
+        END IF
+        IniIdxVersion& = IniDocVersion&
+    END IF
+    IniIdxHintKind%% = 0 'any other edit leaves the index to be rebuilt
+END SUB
 
 FUNCTION IniFindKey%% (body&, sectEnd&, key$, lineStart&, contentEnd&)
     SHARED IniWholeFile$

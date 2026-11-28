@@ -295,6 +295,54 @@ a$ = IniNextSection$(T$ + "iter.ini")
 Check "starts over", a$, "[database]"
 IniResetIteration
 
+'------------------------------------------------------------ section index
+Section "Section index"
+WriteRaw T$ + "index.ini", "g=1" + LF$ + "[a]" + LF$ + "; [not a section" + LF$ + "k=1" + LF$ + "[B]" + LF$ + "k=2" + LF$ + "[a]" + LF$ + "k=3" + LF$
+Check "global key", ReadSetting$(T$ + "index.ini", "", "g"), "1"
+Check "first of two sections with one name", ReadSetting$(T$ + "index.ini", "A", "k"), "1"
+Check "case-insensitive name", ReadSetting$(T$ + "index.ini", "b", "k"), "2"
+WriteSetting T$ + "index.ini", "a", "k", "longer value"
+Check "after a write", ReadSetting$(T$ + "index.ini", "b", "k"), "2"
+CheckN "a write keeps the index current", -IniIndexIsCurrent%%, 1
+WriteSetting T$ + "index.ini", "new", "k", "4"
+CheckN "a new section keeps the index current", -IniIndexIsCurrent%%, 1
+Check "new section", ReadSetting$(T$ + "index.ini", "new", "k"), "4"
+
+'random edits; after each one, every lookup must agree with a full scan of the file
+DIM op&, nm$, mismatches&, h1&, b1&, e1&, h2&, b2&, e2&, f1%%, f2%%, saved
+saved = IniDisableAutoCommit
+IniDisableAutoCommit = -1
+RANDOMIZE USING 7
+WriteRaw T$ + "index.ini", "[s1]" + LF$ + "k=1" + LF$
+a$ = ReadSetting$(T$ + "index.ini", "s1", "k")
+FOR op& = 1 TO 1500
+    i& = INT(RND * 30)
+    IF i& = 0 THEN nm$ = "" ELSE nm$ = "s" + LTRIM$(STR$(i&))
+    SELECT CASE INT(RND * 10)
+        CASE 0 TO 5
+            WriteSetting "", nm$, "k" + LTRIM$(STR$(INT(RND * 5))), STRING$(INT(RND * 12), "v")
+        CASE 6, 7
+            IniDeleteKey "", nm$, "k" + LTRIM$(STR$(INT(RND * 5)))
+        CASE 8
+            IF RND < .2 THEN IniDeleteSection "", nm$
+        CASE 9
+            IF RND < .2 THEN IniSortSection "", nm$
+    END SELECT
+    FOR i& = 0 TO 30
+        IF i& = 0 THEN nm$ = "" ELSE nm$ = "S" + LTRIM$(STR$(i&))
+        f1%% = IniFindSection%%(nm$, h1&, b1&, e1&)
+        f2%% = ScanSection%%(nm$, h2&, b2&, e2&)
+        IF f1%% <> f2%% THEN
+            mismatches& = mismatches& + 1
+        ELSEIF f1%% THEN
+            IF h1& <> h2& OR b1& <> b2& OR e1& <> e2& THEN mismatches& = mismatches& + 1
+        END IF
+    NEXT
+NEXT
+CheckN "index agrees with a full scan after 1500 random edits", mismatches&, 0
+IniDisableAutoCommit = saved
+IniCommit
+
 '------------------------------------------------------------ done
 IniClose
 KILL T$ + "*"
@@ -309,6 +357,27 @@ LastErr& = ERR
 PRINT "  UNEXPECTED RUNTIME ERROR"; ERR; "on line"; _ERRORLINE
 Failed& = Failed& + 1
 RESUME NEXT
+
+FUNCTION ScanSection%% (sectName$, hdr&, body&, sectEnd&)
+    'The library's old section search, which reads the file line by line
+    SHARED IniWholeFile$
+    DIM t$, nm$, raw$, target$, kind%%, found%%, p&, np&, L&
+    L& = LEN(IniWholeFile$)
+    hdr& = 0: body& = 0: sectEnd& = L& + 1
+    target$ = LCASE$(sectName$)
+    IF sectName$ = "" THEN found%% = -1: body& = 1
+    p& = 1
+    DO WHILE p& <= L&
+        IniGetLine p&, t$, np&
+        IniParseLine t$, kind%%, nm$, raw$
+        IF kind%% = 2 THEN
+            IF found%% THEN sectEnd& = p&: EXIT DO
+            IF LCASE$(nm$) = target$ THEN found%% = -1: hdr& = p&: body& = np&
+        END IF
+        p& = np&
+    LOOP
+    ScanSection%% = found%%
+END FUNCTION
 
 SUB Section (title$)
     PRINT

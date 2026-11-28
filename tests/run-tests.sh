@@ -12,6 +12,9 @@ mkdir -p "$BIN"
 
 compile() {
     echo "Compiling $1..."
+    # make compares timestamps to the second; without a pause, code generated in the
+    # same second as the previous build can be skipped and the old program linked
+    sleep 1
     (cd "$QB" && ./qb64pe -x "$ROOT/$1.bas" -o "$BIN/$(basename "$1")" > "$BIN/$(basename "$1").log" 2>&1) || {
         cat "$BIN/$(basename "$1").log"
         exit 1
